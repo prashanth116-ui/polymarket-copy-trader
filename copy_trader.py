@@ -37,6 +37,7 @@ class CopyTrader:
             max_daily_loss=self.max_daily_loss,
             max_trade_size=self.max_trade_size,
             max_open_positions=self.max_open_positions,
+            pnl_alert_threshold=self.pnl_alert_threshold,
         )
 
         # Executor (skip in dry-run if no key)
@@ -52,6 +53,9 @@ class CopyTrader:
         # Paper tracker
         self.paper_tracker = PaperTracker() if paper_track else None
 
+        # Phase 4: Paused wallets (persisted in state.json — init before _load_state)
+        self.paused_wallets: set[str] = set()
+
         # State — per-wallet last seen timestamps
         self.last_seen: dict[str, int] = {w: 0 for w in self.target_wallets}
         self._load_state()
@@ -59,6 +63,13 @@ class CopyTrader:
         # Pending orders to cancel after timeout
         self._pending_orders: list[dict] = []  # {order_id, placed_at}
         self.order_timeout = 30  # seconds
+
+        # Phase 1: Filter chain state (in-memory, rebuilds on restart)
+        self._recent_trades: dict[str, list[dict]] = {}  # wallet → [{condition_id, side, outcome, ts}]
+        self._copy_timestamps: dict[str, list[float]] = {}  # wallet → [timestamps]
+
+        # Phase 3: Conviction sizing cache
+        self._wallet_avg_size: dict[str, tuple[float, float]] = {}  # wallet → (avg_size, cached_at)
 
     def _load_config(self):
         # Try config/.env first, then project root .env
@@ -85,6 +96,24 @@ class CopyTrader:
         self.telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
         self.telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
 
+        # Filtering & throttling (Phase 1)
+        self.min_copy_size = float(os.getenv("MIN_COPY_SIZE", "50.0"))
+        self.max_positions_per_wallet = int(os.getenv("MAX_POSITIONS_PER_WALLET", "10"))
+        self.max_copies_per_hour = int(os.getenv("MAX_COPIES_PER_HOUR", "5"))
+        self.hedge_window_sec = int(os.getenv("HEDGE_WINDOW_SEC", "300"))
+
+        # Risk alerts (Phase 4-5)
+        self.pnl_alert_threshold = float(os.getenv("PNL_ALERT_THRESHOLD", "-25.0"))
+        self.auto_demote_losses = int(os.getenv("AUTO_DEMOTE_LOSSES", "3"))
+
+        # Wallet name mapping (order matches TARGET_WALLETS)
+        raw_names = os.getenv("WALLET_NAMES", "")
+        name_list = [n.strip() for n in raw_names.split(",") if n.strip()]
+        self.wallet_names: dict[str, str] = {}
+        for i, wallet in enumerate(self.target_wallets):
+            if i < len(name_list):
+                self.wallet_names[wallet] = name_list[i]
+
         if not self.target_wallets:
             logger.error("TARGET_WALLETS not set")
             sys.exit(1)
@@ -107,10 +136,13 @@ class CopyTrader:
                     self.risk.daily_pnl = state.get("daily_pnl", 0.0)
                     self.risk.trades_today = state.get("trades_today", 0)
                     self.risk.skipped_today = state.get("skipped_today", 0)
+                # Restore paused wallets
+                self.paused_wallets = set(state.get("paused_wallets", []))
                 logger.info(
-                    "State loaded: wallets=%d, trades_today=%d",
+                    "State loaded: wallets=%d, trades_today=%d, paused=%d",
                     len(self.target_wallets),
                     self.risk.trades_today,
+                    len(self.paused_wallets),
                 )
             except Exception as e:
                 logger.warning("Failed to load state: %s", e)
@@ -121,6 +153,7 @@ class CopyTrader:
             "daily_pnl": self.risk.daily_pnl,
             "trades_today": self.risk.trades_today,
             "skipped_today": self.risk.skipped_today,
+            "paused_wallets": list(self.paused_wallets),
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         }
         try:
@@ -154,24 +187,192 @@ class CopyTrader:
         new = [t for t in trades if t.get("timestamp", 0) > cutoff]
         return sorted(new, key=lambda t: t.get("timestamp", 0))
 
-    def _calculate_size(self, trade: dict) -> float:
+    # ── Filter chain (Phase 1) ──────────────────────────────────────────
+
+    def _check_conviction(self, trade: dict) -> bool:
+        """Skip dust trades below MIN_COPY_SIZE."""
+        target_size = float(trade.get("usdcSize", 0))
+        if target_size < self.min_copy_size:
+            logger.debug(
+                "FILTER dust: $%.2f < $%.2f min", target_size, self.min_copy_size
+            )
+            return False
+        return True
+
+    def _check_hedge(self, trade: dict, wallet: str) -> bool:
+        """Detect hedge trades — same condition_id, opposing side/outcome within window."""
+        condition_id = trade.get("conditionId", trade.get("condition_id", ""))
+        side = trade.get("side", "")
+        outcome = trade.get("outcome", "")
+        now = time.time()
+
+        recent = self._recent_trades.get(wallet, [])
+
+        for rt in recent:
+            if (
+                rt["condition_id"] == condition_id
+                and rt["outcome"] == outcome
+                and rt["side"] != side
+                and now - rt["ts"] < self.hedge_window_sec
+            ):
+                logger.info(
+                    "FILTER hedge: %s %s [%s] reverses prior %s within %ds",
+                    side, outcome, condition_id[:12], rt["side"], self.hedge_window_sec,
+                )
+                # Mark prior paper trade as hedged
+                if self.paper_tracker:
+                    for pt in reversed(self.paper_tracker.trades):
+                        if (
+                            not pt["resolved"]
+                            and pt["wallet"] == wallet
+                            and pt["condition_id"] == condition_id
+                            and pt["outcome"] == outcome
+                            and pt["side"] == rt["side"]
+                        ):
+                            pt["hedged"] = True
+                            break
+                return False
+
+        return True
+
+    def _record_recent_trade(self, trade: dict, wallet: str):
+        """Track recent trade for hedge detection."""
+        condition_id = trade.get("conditionId", trade.get("condition_id", ""))
+        entry = {
+            "condition_id": condition_id,
+            "side": trade.get("side", ""),
+            "outcome": trade.get("outcome", ""),
+            "ts": time.time(),
+        }
+        self._recent_trades.setdefault(wallet, []).append(entry)
+        # Prune old entries beyond the window
+        cutoff = time.time() - self.hedge_window_sec * 2
+        self._recent_trades[wallet] = [
+            r for r in self._recent_trades[wallet] if r["ts"] > cutoff
+        ]
+
+    def _check_frequency(self, wallet: str) -> bool:
+        """Enforce MAX_COPIES_PER_HOUR per wallet."""
+        now = time.time()
+        timestamps = self._copy_timestamps.get(wallet, [])
+        # Prune older than 1 hour
+        timestamps = [ts for ts in timestamps if now - ts < 3600]
+        self._copy_timestamps[wallet] = timestamps
+
+        if len(timestamps) >= self.max_copies_per_hour:
+            logger.info(
+                "FILTER throttle: %s...%s at %d/%d copies/hr",
+                wallet[:6], wallet[-4:], len(timestamps), self.max_copies_per_hour,
+            )
+            return False
+        return True
+
+    def _record_copy_timestamp(self, wallet: str):
+        """Record a successful copy timestamp for frequency throttle."""
+        self._copy_timestamps.setdefault(wallet, []).append(time.time())
+
+    def _check_wallet_cap(self, wallet: str) -> bool:
+        """Enforce MAX_POSITIONS_PER_WALLET."""
+        if not self.paper_tracker:
+            return True
+        open_count = self.paper_tracker.get_open_count_by_wallet(wallet)
+        if open_count >= self.max_positions_per_wallet:
+            logger.info(
+                "FILTER cap: %s...%s has %d/%d open positions",
+                wallet[:6], wallet[-4:], open_count, self.max_positions_per_wallet,
+            )
+            return False
+        return True
+
+    # ── Conviction sizing (Phase 3) ──────────────────────────────────────
+
+    def _get_wallet_avg_size(self, wallet: str) -> float:
+        """Fetch average trade size for a wallet. Cached 1 hour."""
+        cached = self._wallet_avg_size.get(wallet)
+        if cached:
+            avg, cached_at = cached
+            if time.time() - cached_at < 3600:
+                return avg
+
+        try:
+            resp = requests.get(
+                ACTIVITY_URL,
+                params={
+                    "user": wallet,
+                    "type": "TRADE",
+                    "limit": 100,
+                    "sortBy": "TIMESTAMP",
+                    "sortDirection": "DESC",
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            trades = resp.json()
+            sizes = [float(t.get("usdcSize", 0)) for t in trades if float(t.get("usdcSize", 0)) > 0]
+            avg = sum(sizes) / len(sizes) if sizes else self.fixed_usdc_size
+        except Exception as e:
+            logger.warning("Failed to fetch avg size for %s...%s: %s", wallet[:6], wallet[-4:], e)
+            avg = self.fixed_usdc_size
+
+        self._wallet_avg_size[wallet] = (avg, time.time())
+        logger.debug("Wallet %s...%s avg size: $%.2f", wallet[:6], wallet[-4:], avg)
+        return avg
+
+    def _calculate_size(self, trade: dict, wallet: str) -> float:
         """Calculate our order size based on sizing mode."""
-        if self.sizing_mode == "multiplier":
+        if self.sizing_mode == "conviction":
+            target_size = float(trade.get("usdcSize", 0))
+            avg_size = self._get_wallet_avg_size(wallet)
+            conviction_mult = min(target_size / avg_size, 3.0) if avg_size > 0 else 1.0
+            size = self.fixed_usdc_size * conviction_mult
+        elif self.sizing_mode == "multiplier":
             target_size = trade.get("usdcSize", 0)
             size = target_size * self.position_multiplier
         else:
             size = self.fixed_usdc_size
         return self.risk.cap_size(size)
 
+    # ── Wallet control (Phase 4) ────────────────────────────────────────
+
+    def _resolve_wallet_name(self, name: str) -> str | None:
+        """Match a wallet by name or partial address. Returns full wallet address or None."""
+        name_lower = name.lower().strip()
+        if name_lower == "all":
+            return "all"
+        # Check by name
+        for wallet, wname in self.wallet_names.items():
+            if wname.lower() == name_lower:
+                return wallet
+        # Check by partial address
+        for wallet in self.target_wallets:
+            if name_lower in wallet:
+                return wallet
+        return None
+
+    def _check_auto_demote(self):
+        """Auto-pause wallets that hit consecutive loss threshold."""
+        if not self.paper_tracker:
+            return
+        for wallet, stats in self.paper_tracker.wallet_stats.items():
+            consec = stats.get("consecutive_losses", 0)
+            if consec >= self.auto_demote_losses and wallet not in self.paused_wallets:
+                self.paused_wallets.add(wallet)
+                wallet_name = self.wallet_names.get(wallet, f"{wallet[:6]}..{wallet[-4:]}")
+                logger.warning("Auto-paused %s after %d consecutive losses", wallet_name, consec)
+                self.notifier.auto_demote(wallet_name, consec)
+                self._save_state()
+
     def _process_trade(self, trade: dict, wallet: str):
-        """Process a single detected trade — risk check, execute, notify."""
+        """Process a single detected trade — filter chain, exit detection, execute, notify."""
         side = trade.get("side", "")
-        price = trade.get("price", 0)
+        price = float(trade.get("price", 0))
         token_id = trade.get("asset", "")
         title = trade.get("title", "Unknown")
         outcome = trade.get("outcome", "")
-        target_size = trade.get("usdcSize", 0)
+        target_size = float(trade.get("usdcSize", 0))
+        condition_id = trade.get("conditionId", trade.get("condition_id", ""))
         wallet_tag = f"{wallet[:6]}..{wallet[-4:]}"
+        wallet_name = self.wallet_names.get(wallet, wallet_tag)
 
         logger.info(
             "[%s] New trade: %s $%.2f @ %.4f [%s — %s]",
@@ -183,15 +384,56 @@ class CopyTrader:
             outcome,
         )
 
-        # Paper track ALL detected trades (before risk check)
+        # ── Phase 2: Exit detection (before filters — always check) ──
+        if self.paper_tracker:
+            match = self.paper_tracker.find_matching_open_trade(
+                wallet, condition_id, outcome, side
+            )
+            if match:
+                pnl = self.paper_tracker.resolve_early_exit(match, price)
+                self.notifier.exit_detected(match, price, pnl, wallet_name)
+                self._record_recent_trade(trade, wallet)
+                return
+
+        # ── Phase 1: Filter chain (cheapest first) ──
+
+        # 1. Conviction filter — skip dust trades (before paper tracking)
+        if not self._check_conviction(trade):
+            return
+
+        # 2. Hedge detection
+        if not self._check_hedge(trade, wallet):
+            return
+
+        # 3. Frequency throttle
+        if not self._check_frequency(wallet):
+            # Still record to paper tracker so we can analyze skipped trades
+            if self.paper_tracker:
+                self.paper_tracker.record_trade(trade, wallet)
+            return
+
+        # 4. Wallet position cap
+        if not self._check_wallet_cap(wallet):
+            # Record to paper tracker — we want to see what we missed
+            if self.paper_tracker:
+                self.paper_tracker.record_trade(trade, wallet)
+            return
+
+        # Record recent trade for future hedge detection
+        self._record_recent_trade(trade, wallet)
+
+        # Paper track trades that pass filters
         if self.paper_tracker:
             self.paper_tracker.record_trade(trade, wallet)
+
+        # Record copy timestamp for frequency throttle
+        self._record_copy_timestamp(wallet)
 
         # In paper-track-only mode, skip copy execution entirely
         if self.paper_track and self.dry_run:
             return
 
-        our_size = self._calculate_size(trade)
+        our_size = self._calculate_size(trade, wallet)
 
         # Risk check
         allowed, reason = self.risk.check_trade(our_size)
@@ -246,6 +488,71 @@ class CopyTrader:
             self.risk.record_skip()
             self.notifier.copy_skip(trade, "Order placement failed")
 
+    def _handle_commands(self):
+        """Poll and respond to Telegram commands."""
+        commands = self.notifier.poll_commands()
+        for cmd, args in commands:
+            if cmd == "/stats":
+                if self.paper_tracker:
+                    summary = self.paper_tracker.get_summary()
+                    self.notifier.send_stats(summary, self.wallet_names)
+                else:
+                    self.notifier.error("Paper tracking not enabled")
+            elif cmd == "/wallets":
+                mode = "DRY RUN" if self.dry_run else "LIVE"
+                if self.paper_track:
+                    mode += " + PAPER TRACK"
+                self.notifier.send_wallets(
+                    self.target_wallets, self.wallet_names, mode, self.paused_wallets
+                )
+            elif cmd == "/today":
+                if self.paper_tracker:
+                    today_trades = self.paper_tracker.get_today_trades()
+                    self.notifier.send_today(today_trades, self.wallet_names)
+                else:
+                    self.notifier.error("Paper tracking not enabled")
+            elif cmd == "/pause":
+                if not args:
+                    self.notifier.error("Usage: /pause <wallet_name|all>")
+                    continue
+                if args.strip().lower() == "all":
+                    self.paused_wallets = set(self.target_wallets)
+                    self._save_state()
+                    self.notifier.wallet_paused("ALL wallets")
+                else:
+                    wallet = self._resolve_wallet_name(args)
+                    if wallet:
+                        self.paused_wallets.add(wallet)
+                        self._save_state()
+                        name = self.wallet_names.get(wallet, f"{wallet[:6]}..{wallet[-4:]}")
+                        self.notifier.wallet_paused(name)
+                    else:
+                        self.notifier.error(f"Unknown wallet: {args}")
+            elif cmd == "/resume":
+                if not args:
+                    self.notifier.error("Usage: /resume <wallet_name|all>")
+                    continue
+                if args.strip().lower() == "all":
+                    self.paused_wallets.clear()
+                    # Reset consecutive losses on resume
+                    if self.paper_tracker:
+                        for stats in self.paper_tracker.wallet_stats.values():
+                            stats["consecutive_losses"] = 0
+                    self._save_state()
+                    self.notifier.wallet_resumed("ALL wallets")
+                else:
+                    wallet = self._resolve_wallet_name(args)
+                    if wallet:
+                        self.paused_wallets.discard(wallet)
+                        # Reset consecutive losses on resume
+                        if self.paper_tracker and wallet in self.paper_tracker.wallet_stats:
+                            self.paper_tracker.wallet_stats[wallet]["consecutive_losses"] = 0
+                        self._save_state()
+                        name = self.wallet_names.get(wallet, f"{wallet[:6]}..{wallet[-4:]}")
+                        self.notifier.wallet_resumed(name)
+                    else:
+                        self.notifier.error(f"Unknown wallet: {args}")
+
     def _cancel_stale_orders(self):
         """Cancel orders that have been open longer than timeout."""
         if not self.executor or self.dry_run:
@@ -277,20 +584,24 @@ class CopyTrader:
         mode = "DRY RUN" if self.dry_run else "LIVE"
         if self.paper_track:
             mode += " + PAPER TRACK"
-        sizing_desc = (
-            f"${self.fixed_usdc_size:.0f} fixed"
-            if self.sizing_mode == "fixed"
-            else f"{self.position_multiplier}x multiplier"
-        )
+        if self.sizing_mode == "conviction":
+            sizing_desc = f"${self.fixed_usdc_size:.0f} conviction (1-3x)"
+        elif self.sizing_mode == "multiplier":
+            sizing_desc = f"{self.position_multiplier}x multiplier"
+        else:
+            sizing_desc = f"${self.fixed_usdc_size:.0f} fixed"
         wallet_list = "\n".join(
             f"  {w[:10]}...{w[-6:]}" for w in self.target_wallets
         )
+        paused_count = len(self.paused_wallets)
+        paused_str = f" ({paused_count} paused)" if paused_count else ""
         config_summary = (
             f"Mode: {mode}\n"
-            f"Targets ({len(self.target_wallets)}):\n{wallet_list}\n"
+            f"Targets ({len(self.target_wallets)}{paused_str}):\n{wallet_list}\n"
             f"Sizing: {sizing_desc}\n"
             f"Poll: {self.poll_interval}s\n"
-            f"Limits: ${self.max_daily_loss:.0f} daily / ${self.max_trade_size:.0f} trade / {self.max_open_positions} positions"
+            f"Limits: ${self.max_daily_loss:.0f} daily / ${self.max_trade_size:.0f} trade / {self.max_open_positions} positions\n"
+            f"Filters: min ${self.min_copy_size:.0f} / {self.max_positions_per_wallet} pos/wallet / {self.max_copies_per_hour} copies/hr / {self.hedge_window_sec}s hedge"
         )
         logger.info("Starting copy trader\n%s", config_summary)
         self.notifier.startup(config_summary)
@@ -304,6 +615,20 @@ class CopyTrader:
 
                     if new_trades:
                         any_new = True
+                        # Always update last_seen (even if paused — prevents flood on resume)
+                        for trade in new_trades:
+                            ts = trade.get("timestamp", 0)
+                            if ts > self.last_seen.get(wallet, 0):
+                                self.last_seen[wallet] = ts
+
+                        # Skip processing if wallet is paused
+                        if wallet in self.paused_wallets:
+                            logger.debug(
+                                "Skipping %d trade(s) from paused wallet %s...%s",
+                                len(new_trades), wallet[:6], wallet[-4:],
+                            )
+                            continue
+
                         logger.info(
                             "Detected %d new trade(s) from %s...%s",
                             len(new_trades),
@@ -312,20 +637,26 @@ class CopyTrader:
                         )
                         for trade in new_trades:
                             self._process_trade(trade, wallet)
-                            ts = trade.get("timestamp", 0)
-                            if ts > self.last_seen.get(wallet, 0):
-                                self.last_seen[wallet] = ts
 
                 if any_new:
                     self._save_state()
 
                 self._cancel_stale_orders()
+                self._handle_commands()
 
                 # Check paper trade resolutions
                 if self.paper_tracker:
                     resolved = self.paper_tracker.check_resolutions()
                     if resolved:
                         self.notifier.paper_resolutions_batch(resolved)
+                        # Check auto-demotion after resolutions
+                        self._check_auto_demote()
+
+                    # Check P/L threshold (Phase 5)
+                    if self.risk.check_pnl_threshold():
+                        self.notifier.pnl_warning(
+                            self.risk.daily_pnl, self.risk.pnl_alert_threshold
+                        )
 
             except Exception as e:
                 logger.error("Poll loop error: %s", e, exc_info=True)

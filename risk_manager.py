@@ -12,10 +12,12 @@ class RiskManager:
         max_daily_loss: float = 50.0,
         max_trade_size: float = 25.0,
         max_open_positions: int = 20,
+        pnl_alert_threshold: float = -25.0,
     ):
         self.max_daily_loss = max_daily_loss
         self.max_trade_size = max_trade_size
         self.max_open_positions = max_open_positions
+        self.pnl_alert_threshold = pnl_alert_threshold
 
         # Daily counters (reset at UTC midnight)
         self.daily_pnl = 0.0
@@ -23,6 +25,7 @@ class RiskManager:
         self.skipped_today = 0
         self.open_positions = 0
         self._last_reset_date = datetime.now(timezone.utc).date()
+        self._pnl_alert_fired = False
 
     def _check_daily_reset(self):
         today = datetime.now(timezone.utc).date()
@@ -35,6 +38,7 @@ class RiskManager:
             self.daily_pnl = 0.0
             self.trades_today = 0
             self.skipped_today = 0
+            self._pnl_alert_fired = False
             self._last_reset_date = today
 
     def check_trade(self, usdc_size: float) -> tuple[bool, str]:
@@ -80,6 +84,14 @@ class RiskManager:
     def record_skip(self):
         self._check_daily_reset()
         self.skipped_today += 1
+
+    def check_pnl_threshold(self) -> bool:
+        """Check if daily P/L has crossed the warning threshold. Returns True once per day."""
+        self._check_daily_reset()
+        if not self._pnl_alert_fired and self.daily_pnl <= self.pnl_alert_threshold:
+            self._pnl_alert_fired = True
+            return True
+        return False
 
     def get_stats(self) -> dict:
         self._check_daily_reset()

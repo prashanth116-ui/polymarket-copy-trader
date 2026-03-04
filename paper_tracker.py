@@ -12,11 +12,19 @@ logger = logging.getLogger(__name__)
 CLOB_MARKET_URL = "https://clob.polymarket.com/markets/{}"
 PAPER_STATE_FILE = Path(__file__).parent / "paper_trades.json"
 
+# Age-based resolution polling intervals (Phase 5 optimization)
+_RESOLUTION_INTERVALS = [
+    (3600, 60),       # <1hr old → check every 60s
+    (86400, 300),     # 1-24hr old → check every 5min
+    (float("inf"), 1800),  # >24hr old → check every 30min
+]
+
 
 class PaperTracker:
     def __init__(self):
         self.trades: list[dict] = []
         self.wallet_stats: dict[str, dict] = {}
+        self._last_checked: dict[str, float] = {}  # condition_id → last check timestamp
         self._load_state()
 
     # ── State persistence ──────────────────────────────────────────────
@@ -89,23 +97,117 @@ class PaperTracker:
             wallet_tag,
         )
 
+    # ── Queries ──────────────────────────────────────────────────────────
+
+    def get_open_count_by_wallet(self, wallet: str) -> int:
+        """Count unresolved trades for a specific wallet."""
+        return sum(1 for t in self.trades if t["wallet"] == wallet and not t["resolved"])
+
+    def find_matching_open_trade(
+        self, wallet: str, condition_id: str, outcome: str, closing_side: str
+    ) -> dict | None:
+        """Find the most recent unresolved trade that this new trade is closing.
+
+        A SELL closes a prior BUY on the same condition+outcome+wallet (and vice versa).
+        Returns the matching trade dict or None.
+        """
+        opening_side = "BUY" if closing_side == "SELL" else "SELL"
+        # Search reverse chronological (most recent first)
+        for trade in reversed(self.trades):
+            if (
+                not trade["resolved"]
+                and trade["wallet"] == wallet
+                and trade["condition_id"] == condition_id
+                and trade["outcome"] == outcome
+                and trade["side"] == opening_side
+            ):
+                return trade
+        return None
+
+    def resolve_early_exit(self, trade: dict, exit_price: float) -> float:
+        """Resolve a trade via early exit (wallet sold before market resolution).
+
+        Returns P/L.
+        """
+        entry_price = trade["price"]
+        size = trade["usdc_size"]
+
+        if trade["side"] == "BUY":
+            # Bought at entry_price, sold at exit_price
+            pnl = (exit_price - entry_price) * size
+        else:
+            # Sold at entry_price, bought back at exit_price
+            pnl = (entry_price - exit_price) * size
+
+        trade["resolved"] = True
+        trade["won"] = pnl > 0
+        trade["pnl"] = pnl
+        trade["exit_type"] = "early_exit"
+        trade["exit_price"] = exit_price
+
+        self._update_wallet_stats(trade["wallet"], trade["won"], pnl)
+        self._save_state()
+
+        wallet_tag = f"{trade['wallet'][:6]}..{trade['wallet'][-4:]}"
+        result_str = "WIN" if trade["won"] else "LOSS"
+        logger.info(
+            "[PAPER EXIT] %s: %s %s @ %.4f → exit @ %.4f = $%.2f (%s)",
+            result_str,
+            trade["side"],
+            trade["outcome"],
+            entry_price,
+            exit_price,
+            pnl,
+            wallet_tag,
+        )
+        return pnl
+
     # ── Resolution checking ────────────────────────────────────────────
 
     def check_resolutions(self) -> list[dict]:
-        """Check Gamma API for unresolved trades. Returns list of newly resolved trades."""
+        """Check CLOB API for unresolved trades. Returns list of newly resolved trades.
+
+        Uses age-based polling intervals to reduce API calls:
+        - <1hr old trades → check every 60s
+        - 1-24hr old → check every 5min
+        - >24hr old → check every 30min
+        """
         unresolved = [t for t in self.trades if not t["resolved"]]
         if not unresolved:
             return []
+
+        now = time.time()
 
         # Group by condition_id to batch API calls
         by_condition: dict[str, list[dict]] = {}
         for t in unresolved:
             cid = t["condition_id"]
-            if cid:
-                by_condition.setdefault(cid, []).append(t)
+            if not cid:
+                continue
+
+            # Age-based throttling — find oldest trade's age for this condition
+            if cid not in by_condition:
+                # Check if we should poll this condition_id yet
+                last_check = self._last_checked.get(cid, 0)
+                oldest_ts = t.get("timestamp", now)
+                if oldest_ts > 1e12:
+                    oldest_ts /= 1000
+                age = now - oldest_ts
+
+                interval = _RESOLUTION_INTERVALS[-1][1]  # default: 30min
+                for age_threshold, check_interval in _RESOLUTION_INTERVALS:
+                    if age < age_threshold:
+                        interval = check_interval
+                        break
+
+                if now - last_check < interval:
+                    continue  # Skip — too soon to re-check
+
+            by_condition.setdefault(cid, []).append(t)
 
         resolved = []
         for condition_id, trades in by_condition.items():
+            self._last_checked[condition_id] = now
             result = self._check_market_resolution(condition_id)
             if result is None:
                 continue
@@ -213,6 +315,7 @@ class PaperTracker:
                 "total_pnl": 0.0,
                 "avg_win": 0.0,
                 "avg_loss": 0.0,
+                "consecutive_losses": 0,
                 "_win_pnl_sum": 0.0,
                 "_loss_pnl_sum": 0.0,
             }
@@ -223,9 +326,11 @@ class PaperTracker:
         if won:
             stats["wins"] += 1
             stats["_win_pnl_sum"] += pnl
+            stats["consecutive_losses"] = 0
         else:
             stats["losses"] += 1
             stats["_loss_pnl_sum"] += pnl
+            stats["consecutive_losses"] = stats.get("consecutive_losses", 0) + 1
 
         stats["total_pnl"] += pnl
         stats["win_rate"] = stats["wins"] / stats["total"] if stats["total"] > 0 else 0.0
@@ -239,6 +344,20 @@ class PaperTracker:
             "win_rate": 0.0, "total_pnl": 0.0,
             "avg_win": 0.0, "avg_loss": 0.0,
         })
+
+    def get_today_trades(self) -> list[dict]:
+        """Return trades recorded today (UTC)."""
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        result = []
+        for t in self.trades:
+            ts = t.get("timestamp", 0)
+            if ts > 1e12:
+                ts /= 1000
+            trade_date = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+            if trade_date == today:
+                result.append(t)
+        return result
 
     def get_summary(self) -> dict:
         """Return combined summary across all wallets."""
