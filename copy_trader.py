@@ -67,6 +67,7 @@ class CopyTrader:
         # Phase 1: Filter chain state (in-memory, rebuilds on restart)
         self._recent_trades: dict[str, list[dict]] = {}  # wallet → [{condition_id, side, outcome, ts}]
         self._copy_timestamps: dict[str, list[float]] = {}  # wallet → [timestamps]
+        self._seen_markets: set[tuple[str, str, str]] = set()  # (wallet, condition_id, outcome)
 
         # Phase 3: Conviction sizing cache
         self._wallet_avg_size: dict[str, tuple[float, float]] = {}  # wallet → (avg_size, cached_at)
@@ -101,6 +102,10 @@ class CopyTrader:
         self.max_positions_per_wallet = int(os.getenv("MAX_POSITIONS_PER_WALLET", "10"))
         self.max_copies_per_hour = int(os.getenv("MAX_COPIES_PER_HOUR", "5"))
         self.hedge_window_sec = int(os.getenv("HEDGE_WINDOW_SEC", "300"))
+
+        # Quality filters
+        self.min_price_edge = float(os.getenv("MIN_PRICE_EDGE", "0.15"))
+        self.max_price_edge = float(os.getenv("MAX_PRICE_EDGE", "0.85"))
 
         # Risk alerts (Phase 4-5)
         self.pnl_alert_threshold = float(os.getenv("PNL_ALERT_THRESHOLD", "-25.0"))
@@ -284,6 +289,36 @@ class CopyTrader:
             return False
         return True
 
+    def _check_price_edge(self, trade: dict) -> bool:
+        """Skip trades at extreme prices where risk/reward is poor."""
+        price = float(trade.get("price", 0))
+        if price < self.min_price_edge or price > self.max_price_edge:
+            logger.debug(
+                "FILTER price: %.2f outside [%.2f, %.2f]",
+                price, self.min_price_edge, self.max_price_edge,
+            )
+            return False
+        return True
+
+    def _check_first_trade_only(self, trade: dict, wallet: str) -> bool:
+        """Only copy the first trade per wallet per market+outcome. Skip position-building."""
+        condition_id = trade.get("conditionId", trade.get("condition_id", ""))
+        outcome = trade.get("outcome", "")
+        key = (wallet, condition_id, outcome)
+        if key in self._seen_markets:
+            logger.debug(
+                "FILTER repeat: %s already seen for %s...%s",
+                condition_id[:12], wallet[:6], wallet[-4:],
+            )
+            return False
+        return True
+
+    def _record_seen_market(self, trade: dict, wallet: str):
+        """Mark a market+outcome as seen for this wallet."""
+        condition_id = trade.get("conditionId", trade.get("condition_id", ""))
+        outcome = trade.get("outcome", "")
+        self._seen_markets.add((wallet, condition_id, outcome))
+
     # ── Conviction sizing (Phase 3) ──────────────────────────────────────
 
     def _get_wallet_avg_size(self, wallet: str) -> float:
@@ -395,34 +430,44 @@ class CopyTrader:
                 self._record_recent_trade(trade, wallet)
                 return
 
-        # ── Phase 1: Filter chain (cheapest first) ──
+        # ── Filter chain (cheapest first, quality over quantity) ──
 
-        # 1. Conviction filter — skip dust trades (before paper tracking)
+        # 1. Conviction filter — skip dust trades
         if not self._check_conviction(trade):
             return
 
-        # 2. Hedge detection
+        # 2. Price edge filter — skip extreme odds
+        if not self._check_price_edge(trade):
+            return
+
+        # 3. First-trade-only — skip position-building repeats
+        if not self._check_first_trade_only(trade, wallet):
+            # Still aggregate into existing paper position
+            if self.paper_tracker:
+                self.paper_tracker.record_trade(trade, wallet)
+            return
+
+        # 4. Hedge detection
         if not self._check_hedge(trade, wallet):
             return
 
-        # 3. Frequency throttle
+        # 5. Frequency throttle
         if not self._check_frequency(wallet):
-            # Still record to paper tracker so we can analyze skipped trades
             if self.paper_tracker:
                 self.paper_tracker.record_trade(trade, wallet)
             return
 
-        # 4. Wallet position cap
+        # 6. Wallet position cap
         if not self._check_wallet_cap(wallet):
-            # Record to paper tracker — we want to see what we missed
             if self.paper_tracker:
                 self.paper_tracker.record_trade(trade, wallet)
             return
 
-        # Record recent trade for future hedge detection
+        # All filters passed — record trade
         self._record_recent_trade(trade, wallet)
+        self._record_seen_market(trade, wallet)
 
-        # Paper track trades that pass filters
+        # Paper track trades that pass all filters
         if self.paper_tracker:
             self.paper_tracker.record_trade(trade, wallet)
 
@@ -601,7 +646,7 @@ class CopyTrader:
             f"Sizing: {sizing_desc}\n"
             f"Poll: {self.poll_interval}s\n"
             f"Limits: ${self.max_daily_loss:.0f} daily / ${self.max_trade_size:.0f} trade / {self.max_open_positions} positions\n"
-            f"Filters: min ${self.min_copy_size:.0f} / {self.max_positions_per_wallet} pos/wallet / {self.max_copies_per_hour} copies/hr / {self.hedge_window_sec}s hedge"
+            f"Filters: min ${self.min_copy_size:.0f} / {self.min_price_edge:.0f}-{self.max_price_edge:.0f}c / first-only / {self.max_positions_per_wallet} pos/wallet / {self.max_copies_per_hour}/hr"
         )
         logger.info("Starting copy trader\n%s", config_summary)
         self.notifier.startup(config_summary)
@@ -652,11 +697,13 @@ class CopyTrader:
                         # Check auto-demotion after resolutions
                         self._check_auto_demote()
 
-                    # Check P/L threshold (Phase 5)
-                    if self.risk.check_pnl_threshold():
-                        self.notifier.pnl_warning(
-                            self.risk.daily_pnl, self.risk.pnl_alert_threshold
-                        )
+                    # Check P/L threshold against paper tracker (not risk_manager)
+                    paper_pnl = sum(
+                        s.get("total_pnl", 0)
+                        for s in self.paper_tracker.wallet_stats.values()
+                    )
+                    if self.risk.check_pnl_threshold(paper_pnl):
+                        self.notifier.pnl_warning(paper_pnl, self.pnl_alert_threshold)
 
             except Exception as e:
                 logger.error("Poll loop error: %s", e, exc_info=True)

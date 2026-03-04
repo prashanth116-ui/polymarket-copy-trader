@@ -85,10 +85,16 @@ class RiskManager:
         self._check_daily_reset()
         self.skipped_today += 1
 
-    def check_pnl_threshold(self) -> bool:
-        """Check if daily P/L has crossed the warning threshold. Returns True once per day."""
+    def check_pnl_threshold(self, pnl: float | None = None) -> bool:
+        """Check if P/L has crossed the warning threshold. Returns True once per day.
+
+        Args:
+            pnl: External P/L value to check (e.g. from paper tracker).
+                 Falls back to self.daily_pnl if not provided.
+        """
         self._check_daily_reset()
-        if not self._pnl_alert_fired and self.daily_pnl <= self.pnl_alert_threshold:
+        check_value = pnl if pnl is not None else self.daily_pnl
+        if not self._pnl_alert_fired and check_value <= self.pnl_alert_threshold:
             self._pnl_alert_fired = True
             return True
         return False

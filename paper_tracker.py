@@ -20,12 +20,17 @@ _RESOLUTION_INTERVALS = [
 ]
 
 
+STALE_THRESHOLD_SEC = 48 * 3600  # 48 hours
+
+
 class PaperTracker:
     def __init__(self):
         self.trades: list[dict] = []
         self.wallet_stats: dict[str, dict] = {}
         self._last_checked: dict[str, float] = {}  # condition_id → last check timestamp
         self._load_state()
+        self._backfill_consecutive_losses()
+        self._purge_stale_trades()
 
     # ── State persistence ──────────────────────────────────────────────
 
@@ -54,17 +59,115 @@ class PaperTracker:
         except Exception as e:
             logger.error("Failed to save paper state: %s", e)
 
+    # ── Startup maintenance ─────────────────────────────────────────────
+
+    def _backfill_consecutive_losses(self):
+        """Rebuild consecutive_losses from resolved trade history on startup.
+
+        Walks resolved trades in chronological order per wallet. This ensures
+        auto-demotion works correctly even after a restart/deploy.
+        """
+        # Group resolved trades by wallet, sorted by timestamp
+        from collections import defaultdict
+        by_wallet: dict[str, list[dict]] = defaultdict(list)
+        for t in self.trades:
+            if t["resolved"] and t.get("won") is not None:
+                by_wallet[t["wallet"]].append(t)
+
+        for wallet, trades in by_wallet.items():
+            trades.sort(key=lambda t: t.get("timestamp", 0))
+            consec = 0
+            for t in trades:
+                if t["won"]:
+                    consec = 0
+                else:
+                    consec += 1
+
+            if wallet in self.wallet_stats:
+                old = self.wallet_stats[wallet].get("consecutive_losses", 0)
+                if old != consec:
+                    self.wallet_stats[wallet]["consecutive_losses"] = consec
+                    logger.info(
+                        "Backfilled consecutive_losses for %s...%s: %d → %d",
+                        wallet[:6], wallet[-4:], old, consec,
+                    )
+
+    def _purge_stale_trades(self):
+        """Mark unresolved trades older than STALE_THRESHOLD_SEC as expired.
+
+        Prevents bloated paper_trades.json and inflated wallet cap counters.
+        Runs on startup.
+        """
+        now = time.time()
+        purged = 0
+        for t in self.trades:
+            if t["resolved"]:
+                continue
+            ts = t.get("timestamp", 0)
+            if ts > 1e12:
+                ts /= 1000
+            age = now - ts
+            if age > STALE_THRESHOLD_SEC:
+                t["resolved"] = True
+                t["won"] = None
+                t["pnl"] = 0
+                t["exit_type"] = "expired"
+                purged += 1
+
+        if purged:
+            self._save_state()
+            logger.info("Purged %d stale trades (>%dh old)", purged, STALE_THRESHOLD_SEC // 3600)
+
     # ── Trade recording ────────────────────────────────────────────────
 
     def record_trade(self, trade: dict, wallet: str):
-        """Record a detected trade for paper tracking."""
+        """Record a detected trade for paper tracking.
+
+        Aggregates order splits: if an unresolved trade exists on the same
+        wallet + condition_id + outcome + side, merge into it (volume-weighted
+        avg price, summed size) instead of creating a new entry.
+        """
         condition_id = trade.get("conditionId", trade.get("condition_id", ""))
         outcome = trade.get("outcome", "")
+        side = trade.get("side", "")
         timestamp = trade.get("timestamp", int(time.time()))
         trade_id = f"{condition_id}:{outcome}:{timestamp}"
+        new_price = float(trade.get("price", 0))
+        new_size = float(trade.get("usdcSize", 0))
 
-        # Skip duplicates
+        # Skip exact duplicates (same timestamp)
         if any(t["id"] == trade_id for t in self.trades):
+            return
+
+        # Aggregate: find existing unresolved trade on same position
+        existing = None
+        for t in reversed(self.trades):
+            if (
+                not t["resolved"]
+                and t["wallet"] == wallet
+                and t["condition_id"] == condition_id
+                and t["outcome"] == outcome
+                and t["side"] == side
+            ):
+                existing = t
+                break
+
+        wallet_tag = f"{wallet[:6]}..{wallet[-4:]}"
+
+        if existing:
+            # Merge: volume-weighted average price, sum size
+            old_size = existing["usdc_size"]
+            old_price = existing["price"]
+            total_size = old_size + new_size
+            existing["price"] = (old_price * old_size + new_price * new_size) / total_size if total_size > 0 else new_price
+            existing["usdc_size"] = total_size
+            existing["timestamp"] = max(existing["timestamp"], timestamp)
+            self._save_state()
+            logger.info(
+                "[PAPER] Merged: %s %s +$%.2f → $%.2f @ %.4f [%s] (%s)",
+                side, outcome, new_size, total_size, existing["price"],
+                existing["title"][:40], wallet_tag,
+            )
             return
 
         entry = {
@@ -74,9 +177,9 @@ class PaperTracker:
             "token_id": trade.get("asset", ""),
             "title": trade.get("title", "Unknown"),
             "outcome": outcome,
-            "side": trade.get("side", ""),
-            "price": float(trade.get("price", 0)),
-            "usdc_size": float(trade.get("usdcSize", 0)),
+            "side": side,
+            "price": new_price,
+            "usdc_size": new_size,
             "timestamp": timestamp,
             "resolved": False,
             "won": None,
@@ -85,7 +188,6 @@ class PaperTracker:
         self.trades.append(entry)
         self._save_state()
 
-        wallet_tag = f"{wallet[:6]}..{wallet[-4:]}"
         logger.info(
             "[PAPER] Recorded: %s %s $%.2f @ %.4f [%s — %s] (%s)",
             entry["side"],
