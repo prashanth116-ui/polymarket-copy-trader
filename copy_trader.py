@@ -293,7 +293,7 @@ class CopyTrader:
         """Skip trades at extreme prices where risk/reward is poor."""
         price = float(trade.get("price", 0))
         if price < self.min_price_edge or price > self.max_price_edge:
-            logger.debug(
+            logger.info(
                 "FILTER price: %.2f outside [%.2f, %.2f]",
                 price, self.min_price_edge, self.max_price_edge,
             )
@@ -306,7 +306,7 @@ class CopyTrader:
         outcome = trade.get("outcome", "")
         key = (wallet, condition_id, outcome)
         if key in self._seen_markets:
-            logger.debug(
+            logger.info(
                 "FILTER repeat: %s already seen for %s...%s",
                 condition_id[:12], wallet[:6], wallet[-4:],
             )
@@ -432,6 +432,9 @@ class CopyTrader:
 
         # ── Filter chain (cheapest first, quality over quantity) ──
 
+        # Mark market as seen for first-trade-only (even if this trade is dust)
+        self._record_seen_market(trade, wallet)
+
         # 1. Conviction filter — skip dust trades
         if not self._check_conviction(trade):
             return
@@ -465,7 +468,6 @@ class CopyTrader:
 
         # All filters passed — record trade
         self._record_recent_trade(trade, wallet)
-        self._record_seen_market(trade, wallet)
 
         # Paper track trades that pass all filters
         if self.paper_tracker:
@@ -646,7 +648,7 @@ class CopyTrader:
             f"Sizing: {sizing_desc}\n"
             f"Poll: {self.poll_interval}s\n"
             f"Limits: ${self.max_daily_loss:.0f} daily / ${self.max_trade_size:.0f} trade / {self.max_open_positions} positions\n"
-            f"Filters: min ${self.min_copy_size:.0f} / {self.min_price_edge:.0f}-{self.max_price_edge:.0f}c / first-only / {self.max_positions_per_wallet} pos/wallet / {self.max_copies_per_hour}/hr"
+            f"Filters: min ${self.min_copy_size:.0f} / {self.min_price_edge:.2f}-{self.max_price_edge:.2f} price / first-only / {self.max_positions_per_wallet} pos/wallet / {self.max_copies_per_hour}/hr"
         )
         logger.info("Starting copy trader\n%s", config_summary)
         self.notifier.startup(config_summary)
